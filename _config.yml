@@ -157,6 +157,7 @@ include:
   - _pages
   - files
 exclude:
+  - brot-api
   - "*.sublime-project"
   - "*.sublime-workspace"
   - .asset-cache

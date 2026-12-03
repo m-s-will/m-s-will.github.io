@@ -11,3 +11,6 @@ Gemfile.lock
 # Ingore files created by npm
 node_modules
 package-lock.json
+# Cloudflare Worker for /brot/ (local state and local secrets)
+.wrangler/
+.dev.vars

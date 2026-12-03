@@ -4,6 +4,8 @@ permalink: /brot/
 title: "Brot"
 sitemap: false
 hidden: true # unlisted: skipped by page-archive listings, not in nav or sitemap
+# Cloudflare Worker from brot-api/. Empty = ticks are kept in this browser only.
+brot_api: "https://brot-api.brot-api.workers.dev"
 ---
 <!doctype html>
 <html lang="en">
@@ -47,6 +49,20 @@ body {
 .progress .count { font-weight: 650; font-variant-numeric: tabular-nums; }
 .meter { flex: 1 1 220px; height: 10px; background: var(--chip); border-radius: 99px; overflow: hidden; }
 .meter span { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--crust-soft), var(--ok)); transition: width .4s ease; }
+.sync { font-size: .85rem; color: var(--muted); white-space: nowrap; }
+.sync::before { content: "●"; margin-right: 5px; }
+.sync[data-kind="ok"]::before { color: var(--ok); }
+.sync[data-kind="busy"]::before { color: var(--crust-soft); }
+.sync[data-kind="off"]::before { color: #c0392b; }
+.unlock {
+  margin-top: 16px; padding: 14px; border: 1px solid var(--crust-soft); border-radius: 14px;
+  background: var(--card); max-width: 34em;
+}
+.unlock label { display: block; font-weight: 600; margin-bottom: 8px; }
+.unlock-msg { margin: 8px 0 0; font-size: .9rem; color: #c0392b; }
+.unlock-msg:empty { display: none; }
+.unlock.nudge { animation: nudge .4s ease; }
+@keyframes nudge { 25% { transform: translateX(-6px); } 75% { transform: translateX(6px); } }
 .btn {
   font: inherit; font-size: .92rem; cursor: pointer; border-radius: 99px; padding: 7px 14px;
   border: 1px solid var(--line); background: var(--card); color: var(--ink); white-space: nowrap;
@@ -163,8 +179,16 @@ footer a { color: var(--crust); }
   <div class="progress">
     <span class="count" id="count">0 / {{ breads | size }} tried</span>
     <div class="meter" aria-hidden="true"><span id="meter"></span></div>
-    <button class="btn" id="share" type="button">Share progress</button>
+    <span class="sync" id="sync" data-kind="off" role="status" hidden></span>
   </div>
+  <form class="unlock" id="unlock" hidden>
+    <label for="pass">🔒 Enter our passphrase to load and save ticks.</label>
+    <div class="row">
+      <input class="search" id="pass" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="go" required>
+      <button class="btn" type="submit">Unlock</button>
+    </div>
+    <p class="unlock-msg" id="unlock-msg" aria-live="polite"></p>
+  </form>
 </header>
 
 <div class="bar" id="bar">
@@ -230,183 +254,264 @@ footer a { color: var(--crust); }
 <footer class="wrap">
   <p>Bread names: the excerpt of the Deutsches Brotregister on <a href="https://www.brotexperte.de/brotsorten/brotspezialitaeten-aus-dem-deutschen-brotregister/" rel="noopener noreferrer">brotexperte.de</a>. Descriptions researched December 2026.</p>
   <p><strong>Bakery original</strong> means a single bakery registered the name and the recipe is not public, so we will only find it at that bakery. For those, the description explains the name. <strong>📍</strong> marks where a bread is found or where its name points; <strong>🗓</strong> marks when it is baked.</p>
-  <p>Ticks are saved in this browser only. “Share progress” makes a link; opening it on the other phone adds the ticks from that link.</p>
+  {%- assign api = page.brot_api | default: "" %}
+  {%- if api != "" %}
+  <p>Ticks are saved on our server, so both phones show the same list. Each phone asks for the passphrase once. Ticks made offline are saved as soon as the phone is back online.</p>
+  {%- else %}
+  <p>Ticks are saved in this browser only.</p>
+  {%- endif %}
 </footer>
 
 <div class="toast" id="toast" role="status"></div>
 
 <script>
-(function () {
+(() => {
   "use strict";
-  var KEY = "brot-tried-v1";
-  var items = Array.prototype.slice.call(document.querySelectorAll(".bread"));
-  var sections = Array.prototype.slice.call(document.querySelectorAll("section.letter"));
-  var N = items.length;
-  var byId = {};
-  var state = load();
-  var filter = { q: "", status: "all", cat: "all" };
-  var $ = function (id) { return document.getElementById(id); };
+  const API = {{ page.brot_api | default: "" | jsonify }}.replace(/\/+$/, "");
+  const KEY = "brot-tried-v1";        // what the page shows: bread id -> date ("" = unknown)
+  const PENDING_KEY = "brot-pending-v1"; // changes not yet on the server: id -> date, or null for "unticked"
+  const PASS_KEY = "brot-pass-v1";
+  const MIGRATED_KEY = "brot-migrated-v1";
+  const $ = (id) => document.getElementById(id);
+  const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+  const store = {
+    get(k, fallback) {
+      try { const v = localStorage.getItem(k); return v === null ? fallback : JSON.parse(v); } catch { return fallback; }
+    },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode: this visit only */ } },
+    del(k) { try { localStorage.removeItem(k); } catch { /* ignore */ } },
+  };
 
-  function load() {
-    try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch (e) { return {}; }
-  }
-  function save() {
-    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { /* private mode: ticks last for this visit only */ }
-  }
-  function norm(s) {
-    return s.normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/ß/g, "ss").toLowerCase();
-  }
+  const items = [...document.querySelectorAll(".bread")];
+  const sections = [...document.querySelectorAll("section.letter")];
+  const N = items.length;
+  const byId = {};
+  const filter = { q: "", status: "all", cat: "all" };
+  let state = store.get(KEY, {});
+  let pending = store.get(PENDING_KEY, {});
+  let pass = API ? store.get(PASS_KEY, "") : "";
+
+  const norm = (s) => s.normalize("NFD").replace(/\p{M}/gu, "").replace(/ß/g, "ss").toLowerCase();
+  const normPass = (s) => s.trim().toLowerCase().replace(/\s+/g, " ");
   function today() {
-    var d = new Date();
+    const d = new Date();
     return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
   }
   function triedText(iso) {
     if (!iso) return "✓ tried";
-    var d = new Date(iso + "T12:00:00");
+    const d = new Date(iso + "T12:00:00");
     return "✓ tried " + d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
   }
-  var toastTimer;
+  let toastTimer;
   function toast(msg) {
-    var t = $("toast");
+    const t = $("toast");
     t.textContent = msg;
     t.classList.add("show");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { t.classList.remove("show"); }, 3200);
+    toastTimer = setTimeout(() => t.classList.remove("show"), 3200);
   }
 
+  // ---------- Rendering and filters
   function paint(li) {
-    var id = li.dataset.id, done = Object.prototype.hasOwnProperty.call(state, id);
+    const done = has(state, li.dataset.id);
     li.classList.toggle("done", done);
     li._cb.checked = done;
     li._tried.hidden = !done;
-    if (done) li._tried.textContent = triedText(state[id]);
+    if (done) li._tried.textContent = triedText(state[li.dataset.id]);
   }
   function updateProgress() {
-    var n = items.filter(function (li) { return li.classList.contains("done"); }).length;
+    const n = items.filter((li) => li.classList.contains("done")).length;
     $("count").textContent = n + " / " + N + " tried";
     $("meter").style.width = (100 * n / N).toFixed(2) + "%";
   }
   function matches(li) {
-    var done = li.classList.contains("done"), c = filter.cat;
+    const done = li.classList.contains("done"), c = filter.cat;
     if (filter.status === "todo" && done) return false;
     if (filter.status === "done" && !done) return false;
     if (c === "w" && !li.dataset.w) return false;
     if (c === "s" && !li.dataset.s) return false;
-    if ((c === "std" || c === "spec" || c === "intl" || c === "own") && li.dataset.t !== c) return false;
-    return !filter.q || li._text.indexOf(filter.q) !== -1;
+    if (["std", "spec", "intl", "own"].includes(c) && li.dataset.t !== c) return false;
+    return !filter.q || li._text.includes(filter.q);
   }
   function apply() {
-    var shown = 0;
-    items.forEach(function (li) { var m = matches(li); li.hidden = !m; if (m) shown++; });
-    sections.forEach(function (sec) {
-      var any = !!sec.querySelector(".bread:not([hidden])");
+    let shown = 0;
+    for (const li of items) { const m = matches(li); li.hidden = !m; if (m) shown++; }
+    for (const sec of sections) {
+      const any = !!sec.querySelector(".bread:not([hidden])");
       sec.hidden = !any;
-      var a = document.querySelector('.az a[data-letter="' + sec.id.slice(2) + '"]');
+      const a = document.querySelector('.az a[data-letter="' + sec.id.slice(2) + '"]');
       if (a) a.classList.toggle("off", !any);
-    });
+    }
     $("empty").hidden = shown > 0;
     $("status").textContent = shown === N ? "" : "Showing " + shown + " of " + N + " breads";
   }
+  function repaintAll() { items.forEach(paint); updateProgress(); apply(); }
 
-  items.forEach(function (li) {
+  // ---------- Server sync
+  class AuthError extends Error {}
+  function setSync(kind, text) {
+    const el = $("sync");
+    el.hidden = false;
+    el.dataset.kind = kind;
+    el.textContent = text;
+  }
+  async function api(method, path, body, key = pass) {
+    const headers = { Authorization: "Bearer " + key };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const res = await fetch(API + path, {
+      method, headers, cache: "no-store", body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    if (res.status === 401) throw new AuthError("unauthorized");
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return res.json();
+  }
+  // Server state wins, except for changes this phone has not sent yet.
+  function applyServer(ticks) {
+    state = { ...ticks };
+    for (const [id, d] of Object.entries(pending)) {
+      if (d === null) delete state[id];
+      else if (!state[id]) state[id] = d;
+    }
+    store.set(KEY, state);
+    repaintAll();
+  }
+  let syncing = false, again = false;
+  async function sync() {
+    if (!API || !pass) return;
+    if (syncing) { again = true; return; }
+    syncing = true;
+    again = false;
+    if (Object.keys(pending).length) setSync("busy", "Saving…");
+    try {
+      for (const id of Object.keys(pending)) {
+        const d = pending[id];
+        const path = "/ticks/" + encodeURIComponent(id);
+        if (d === null) await api("DELETE", path);
+        else await api("PUT", path, { tried_on: d });
+        if (pending[id] === d) { delete pending[id]; store.set(PENDING_KEY, pending); }
+      }
+      applyServer((await api("GET", "/ticks")).ticks);
+      setSync("ok", "Synced");
+    } catch (e) {
+      again = false;
+      if (e instanceof AuthError) {
+        lock("The passphrase was not accepted. Please enter it again.");
+      } else {
+        const n = Object.keys(pending).length;
+        setSync("off", n ? "Offline: " + n + " not saved yet" : "Offline");
+      }
+    } finally {
+      syncing = false;
+      if (again) sync();
+    }
+  }
+  function lock(msg) {
+    pass = "";
+    store.del(PASS_KEY);
+    $("unlock").hidden = false;
+    $("unlock-msg").textContent = msg || "";
+    setSync("off", "Locked");
+  }
+  function nudgeUnlock() {
+    const f = $("unlock");
+    f.scrollIntoView({ behavior: "smooth", block: "center" });
+    f.classList.remove("nudge");
+    void f.offsetWidth;
+    f.classList.add("nudge");
+    setTimeout(() => $("pass").focus({ preventScroll: true }), 350);
+  }
+  $("unlock").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const key = normPass($("pass").value);
+    if (!key) return;
+    const btn = $("unlock").querySelector("button");
+    btn.disabled = true;
+    $("unlock-msg").textContent = "";
+    try {
+      await api("GET", "/ticks", undefined, key);
+      pass = key;
+      store.set(PASS_KEY, pass);
+      if (!store.get(MIGRATED_KEY, false)) {
+        // Ticks this phone made before the server existed are uploaded once, on its first unlock.
+        for (const [id, d] of Object.entries(state)) if (!has(pending, id)) pending[id] = d;
+        store.set(PENDING_KEY, pending);
+        store.set(MIGRATED_KEY, true);
+      }
+      $("unlock").hidden = true;
+      $("pass").value = "";
+      toast("Unlocked. Ticks are saved on the server now.");
+      await sync();
+    } catch (err) {
+      $("unlock-msg").textContent = err instanceof AuthError
+        ? "That passphrase is not right."
+        : "Can't reach the server. Check the connection and try again.";
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // ---------- Ticking
+  for (const li of items) {
     li._cb = li.querySelector("input");
     li._tried = li.querySelector(".tried");
     li._text = norm(li.querySelector(".body").textContent);
     byId[li.dataset.id] = li;
-    paint(li);
-    li._cb.addEventListener("change", function () {
-      if (li._cb.checked) state[li.dataset.id] = today(); else delete state[li.dataset.id];
-      save(); paint(li); updateProgress();
+    li._cb.addEventListener("change", () => {
+      const id = li.dataset.id, on = li._cb.checked;
+      if (API && !pass) { li._cb.checked = !on; nudgeUnlock(); return; }
+      if (on) state[id] = today(); else delete state[id];
+      store.set(KEY, state);
+      if (API) { pending[id] = on ? state[id] : null; store.set(PENDING_KEY, pending); }
+      paint(li);
+      updateProgress();
       if (filter.status !== "all") setTimeout(apply, 450); /* let the tick animate before the row leaves */
+      sync();
     });
-  });
+  }
 
-  // Chip counts
-  function count(fn) { return items.filter(fn).length; }
-  var counts = {
-    w: count(function (li) { return li.dataset.w; }),
-    s: count(function (li) { return li.dataset.s; })
-  };
-  ["std", "spec", "intl", "own"].forEach(function (t) { counts[t] = count(function (li) { return li.dataset.t === t; }); });
-  document.querySelectorAll(".chip[data-cat] small").forEach(function (sm) {
-    sm.textContent = counts[sm.parentNode.dataset.cat];
-  });
-
-  // Filters
-  document.querySelectorAll(".chip").forEach(function (chip) {
-    chip.addEventListener("click", function () {
-      var key = chip.dataset.status ? "status" : "cat";
+  // ---------- Filter chips and search
+  const count = (fn) => items.filter(fn).length;
+  const counts = { w: count((li) => li.dataset.w), s: count((li) => li.dataset.s) };
+  for (const t of ["std", "spec", "intl", "own"]) counts[t] = count((li) => li.dataset.t === t);
+  document.querySelectorAll(".chip[data-cat] small").forEach((sm) => { sm.textContent = counts[sm.parentNode.dataset.cat]; });
+  document.querySelectorAll(".chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const key = chip.dataset.status ? "status" : "cat";
       filter[key] = chip.dataset[key];
-      document.querySelectorAll(".chip[data-" + key + "]").forEach(function (c) {
-        c.setAttribute("aria-pressed", String(c === chip));
-      });
+      document.querySelectorAll(".chip[data-" + key + "]").forEach((c) => c.setAttribute("aria-pressed", String(c === chip)));
       apply();
     });
   });
-  var qTimer;
-  $("q").addEventListener("input", function (e) {
+  let qTimer;
+  $("q").addEventListener("input", (e) => {
     clearTimeout(qTimer);
-    qTimer = setTimeout(function () { filter.q = norm(e.target.value.trim()); apply(); }, 120);
+    qTimer = setTimeout(() => { filter.q = norm(e.target.value.trim()); apply(); }, 120);
   });
 
-  // Random pick among visible, untried breads
-  $("dice").addEventListener("click", function () {
-    var pool = items.filter(function (li) { return !li.hidden && !li.classList.contains("done"); });
+  // ---------- Random pick among visible, untried breads
+  $("dice").addEventListener("click", () => {
+    const pool = items.filter((li) => !li.hidden && !li.classList.contains("done"));
     if (!pool.length) { toast("Nothing left to try in this view 🎉"); return; }
-    var li = pool[Math.floor(Math.random() * pool.length)];
+    const li = pool[Math.floor(Math.random() * pool.length)];
     li.scrollIntoView({ behavior: "smooth", block: "center" });
-    li.classList.remove("flash"); void li.offsetWidth; li.classList.add("flash");
+    li.classList.remove("flash");
+    void li.offsetWidth;
+    li.classList.add("flash");
   });
 
-  // Share links encode ticks as a bitmask over list positions (keep _data/brot.yml order stable).
-  function encode() {
-    var bytes = new Uint8Array(Math.ceil(N / 8)), s = "";
-    items.forEach(function (li, i) { if (li.classList.contains("done")) bytes[i >> 3] |= 1 << (i & 7); });
-    for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-    return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  }
-  function decode(str) {
-    str = str.replace(/-/g, "+").replace(/_/g, "/");
-    while (str.length % 4) str += "=";
-    var bin = atob(str), ids = [];
-    for (var i = 0; i < N; i++) if ((bin.charCodeAt(i >> 3) || 0) & (1 << (i & 7))) ids.push(items[i].dataset.id);
-    return ids;
-  }
-  $("share").addEventListener("click", function () {
-    var url = location.origin + location.pathname + "#s=" + encode();
-    if (navigator.share) {
-      navigator.share({ title: "Our bread list", url: url }).catch(function () {});
-    } else if (navigator.clipboard && window.isSecureContext) {
-      navigator.clipboard.writeText(url).then(
-        function () { toast("Link copied. Open it on the other phone to add these ticks."); },
-        function () { window.prompt("Copy this link:", url); }
-      );
-    } else {
-      window.prompt("Copy this link:", url);
-    }
-  });
-  var m = location.hash.match(/^#s=([A-Za-z0-9_-]+)$/);
-  if (m) {
-    try {
-      var ids = decode(m[1]);
-      var fresh = ids.filter(function (id) { return !Object.prototype.hasOwnProperty.call(state, id); });
-      if (!fresh.length) {
-        toast("Already up to date: all " + ids.length + " ticks from the link are here.");
-      } else if (window.confirm("This link has " + ids.length + " tried breads, " + fresh.length + " of them new on this device. Add them?")) {
-        fresh.forEach(function (id) { state[id] = ""; paint(byId[id]); });
-        save();
-        toast("Added " + fresh.length + " breads.");
-      }
-    } catch (e) { toast("That share link looks broken."); }
-    history.replaceState(null, "", location.pathname + location.search);
-  }
-
-  // Keep letter jumps clear of the sticky toolbar.
-  function measure() { document.documentElement.style.setProperty("--bar-h", $("bar").offsetHeight + "px"); }
+  // ---------- Layout: keep letter jumps clear of the sticky toolbar
+  const measure = () => document.documentElement.style.setProperty("--bar-h", $("bar").offsetHeight + "px");
   window.addEventListener("resize", measure);
   measure();
-  updateProgress();
-  apply();
+  repaintAll();
+
+  // ---------- Start syncing
+  if (API) {
+    if (pass) { setSync("busy", "Syncing…"); sync(); } else lock("");
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) sync(); });
+    window.addEventListener("online", sync);
+    setInterval(() => { if (!document.hidden) sync(); }, 30000);
+  }
 })();
 </script>
 </body>

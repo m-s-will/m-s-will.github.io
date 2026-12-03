@@ -1,0 +1,17 @@
+name = "brot-api"
+main = "src/index.js"
+compatibility_date = "2026-10-01"
+workers_dev = true
+
+[vars]
+# Pages allowed to call the API from a browser.
+ALLOWED_ORIGINS = "https://m-s-will.github.io,http://localhost:4000,http://127.0.0.1:4000"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "brot"
+database_id = "0232fb85-2f71-446f-9c4e-d37b66595470"
+migrations_dir = "migrations"
+
+# The passphrase is a secret, never stored here:
+#   npx wrangler secret put PASSPHRASE

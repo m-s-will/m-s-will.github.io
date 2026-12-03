@@ -1,0 +1,13 @@
+{
+  "name": "brot-api",
+  "private": true,
+  "description": "Cloudflare Worker that stores the ticks of the /brot/ page",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler d1 migrations apply brot --local && wrangler dev",
+    "deploy": "wrangler d1 migrations apply brot --remote && wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.170.0"
+  }
+}
